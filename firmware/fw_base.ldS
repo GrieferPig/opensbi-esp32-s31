@@ -105,7 +105,11 @@
 	       ADDR(.data) + SIZEOF(.data) <= LOADADDR(.data),
 	       "ESP32-S31 OpenSBI .data relocation source overlaps destination")
 
-	. = ALIGN(0x1000); /* Ensure next section is page aligned */
+	/* Both regions are covered by the same SRAM protection. Keeping
+	 * initialized and zeroed state adjacent saves a whole padding page
+	 * once RAM-resident flash code grows beyond the first page.
+	 */
+	. = ALIGN(64);
 
 	.bss (NOLOAD) :
 	{

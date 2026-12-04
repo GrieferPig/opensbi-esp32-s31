@@ -10,6 +10,7 @@
 
 #include "platform.h"
 
+#define S31_ROM_FLASH_LEGACY_DATA	0x2f07ffe0UL
 #define S31_ROM_FLASH_WRITE		0x2f800168UL
 #define S31_ROM_FLASH_ERASE		0x2f800174UL
 #define S31_ROM_CACHE_WRITEBACK_ALL	0x2f800600UL
@@ -27,6 +28,11 @@
 #define S31_SBI_FLASH_PARK		3
 #define S31_SBI_FLASH_PARK_STATUS	4
 #define S31_SBI_FLASH_RELEASE		5
+#define S31_SBI_FLASH_GET_JEDEC_ID	6
+#define S31_SBI_FLASH_GET_4B_SIZE	7
+#define S31_SBI_FLASH_READ4		8
+#define S31_SBI_FLASH_WRITE4		9
+#define S31_SBI_FLASH_ERASE4		10
 #define S31_SBI_EXT_COPROC		0x09000002UL
 #define S31_SBI_COPROC_SWITCH		0
 #define S31_SBI_COPROC_SAVE		1
@@ -317,7 +323,32 @@ typedef void (*s31_rom_cache_resume_t)(u32 autoload);
 #define S31_PMU_STALL_CODE		0x86U
 #define S31_PMU_STALL_TIMEOUT_CYCLES	32000000U
 
-static u32 s31_flash_buffer[8];
+/* Dedicated 4-byte opcodes, without changing the flash's global mode. */
+#define S31_FLASH_4B_JEDEC        0xc84019U
+#define S31_FLASH_4B_SIZE         0x02000000U
+#define S31_EFUSE_CRYPT_REG        0x20715034UL
+#define S31_EFUSE_CRYPT_ERR_REG    0x2071516cUL
+#define S31_EFUSE_CRYPT_MASK       (7U << 21)
+#define S31_FLASH_FIFO_BYTES      64U
+#define S31_SPI1_BASE             0x20501000UL
+#define S31_SPI1_CMD              0x00
+#define S31_SPI1_ADDR             0x04
+#define S31_SPI1_CTRL             0x08
+#define S31_SPI1_CLOCK            0x14
+#define S31_SPI1_USER             0x18
+#define S31_SPI1_USER1            0x1c
+#define S31_SPI1_USER2            0x20
+#define S31_SPI1_MOSI_DLEN        0x24
+#define S31_SPI1_MISO_DLEN        0x28
+#define S31_SPI1_MISC             0x34
+#define S31_SPI1_CACHE_FCTRL      0x3c
+#define S31_SPI1_DDR               0xd4
+#define S31_SPI1_FIFO             0x58
+#define S31_FLASH_CMD_TIMEOUT     3200000U
+/* At most 320 MHz: allow at least 1.25 seconds for one 4 KiB sector. */
+#define S31_FLASH_WIP_TIMEOUT     400000000U
+
+static u32 s31_flash_buffer[S31_FLASH_FIFO_BYTES / sizeof(u32)];
 
 #define S31_CSR_MHCR 0x7c1
 #define S31_BRANCH_PREDICTOR_MASK (BIT(4) | BIT(5) | BIT(12))
@@ -439,6 +470,130 @@ static inline u32 s31_flash_rdcycle(void)
 	return value;
 }
 
+static inline __attribute__((always_inline)) volatile u32 *s31_flash_reg(u32 reg)
+{
+	return (volatile u32 *)(S31_SPI1_BASE + reg);
+}
+
+/* If controller/flash completion is unknown, resuming XIP is unsafe. */
+static void __attribute__((section(".data.s31_flash_text"), noinline, noreturn))
+s31_flash_failed_completion(void)
+{
+	((s31_rom_software_reset_system_t)S31_ROM_SOFTWARE_RESET_SYSTEM)();
+	for (;;)
+		__asm__ __volatile__("wfi" ::: "memory");
+}
+
+static void __attribute__((section(".data.s31_flash_text"), noinline))
+s31_flash_wait_cmd(void)
+{
+	u32 start = s31_flash_rdcycle();
+
+	while (*s31_flash_reg(S31_SPI1_CMD))
+		if ((u32)(s31_flash_rdcycle() - start) > S31_FLASH_CMD_TIMEOUT)
+			s31_flash_failed_completion();
+}
+
+/* Only used with this hart's code, stack and bounce buffer in SRAM. */
+static void __attribute__((section(".data.s31_flash_text"), noinline))
+s31_flash_user_cmd(u32 opcode, u32 address, u32 length, u32 mode)
+{
+	*s31_flash_reg(S31_SPI1_USER) = BIT(31) |
+		(address ? BIT(30) : 0) | mode;
+	*s31_flash_reg(S31_SPI1_USER1) = address ? 31U << 26 : 0;
+	*s31_flash_reg(S31_SPI1_USER2) = (7U << 28) | opcode;
+	*s31_flash_reg(S31_SPI1_ADDR) = address;
+	*s31_flash_reg(S31_SPI1_MISO_DLEN) = mode == BIT(28) ? length * 8 - 1 : 0;
+	*s31_flash_reg(S31_SPI1_MOSI_DLEN) = mode == BIT(27) ? length * 8 - 1 : 0;
+	__asm__ __volatile__("fence iorw, iorw" ::: "memory");
+	*s31_flash_reg(S31_SPI1_CMD) = BIT(18);
+	s31_flash_wait_cmd();
+	__asm__ __volatile__("fence iorw, iorw" ::: "memory");
+}
+
+static u32 __attribute__((section(".data.s31_flash_text"), noinline))
+s31_flash_status1(void)
+{
+	s31_flash_user_cmd(0x05, 0, 1, BIT(28));
+	return *s31_flash_reg(S31_SPI1_FIFO) & 0xff;
+}
+
+static int __attribute__((section(".data.s31_flash_text"), noinline))
+s31_flash_nor4(u32 fid, u32 address, u32 length)
+{
+	u32 ctrl, clock, user, user1, user2, addr, mosi, miso, misc, fctrl;
+	u32 i, status, start, words = (length + 3) / 4;
+	int ret = 0;
+
+	s31_flash_wait_cmd();
+	ctrl = *s31_flash_reg(S31_SPI1_CTRL);
+	clock = *s31_flash_reg(S31_SPI1_CLOCK);
+	user = *s31_flash_reg(S31_SPI1_USER);
+	user1 = *s31_flash_reg(S31_SPI1_USER1);
+	user2 = *s31_flash_reg(S31_SPI1_USER2);
+	addr = *s31_flash_reg(S31_SPI1_ADDR);
+	mosi = *s31_flash_reg(S31_SPI1_MOSI_DLEN);
+	miso = *s31_flash_reg(S31_SPI1_MISO_DLEN);
+	fctrl = *s31_flash_reg(S31_SPI1_CACHE_FCTRL);
+	misc = *s31_flash_reg(S31_SPI1_MISC);
+	/* Use only CS0 and deassert it between independent commands. */
+	*s31_flash_reg(S31_SPI1_MISC) = (misc | BIT(1)) & ~(BIT(0) | BIT(10));
+	*s31_flash_reg(S31_SPI1_CTRL) = 0; /* 1-1-1 */
+	*s31_flash_reg(S31_SPI1_CLOCK) = (15U << 16) | (7U << 8) | 15U;
+	*s31_flash_reg(S31_SPI1_CACHE_FCTRL) = fctrl | BIT(1);
+
+	start = s31_flash_rdcycle();
+	do {
+		status = s31_flash_status1();
+		if ((u32)(s31_flash_rdcycle() - start) > S31_FLASH_WIP_TIMEOUT)
+			s31_flash_failed_completion();
+	} while (status & BIT(0));
+
+	if (fid == S31_SBI_FLASH_READ4) {
+		s31_flash_user_cmd(0x13, address, length, BIT(28));
+		for (i = 0; i < words; i++)
+			s31_flash_buffer[i] = *s31_flash_reg(S31_SPI1_FIFO + 4 * i);
+		goto restore;
+	}
+
+	s31_flash_user_cmd(0x06, 0, 0, 0);
+	if (!(s31_flash_status1() & BIT(1))) {
+		ret = 1;
+		goto restore;
+	}
+	if (fid == S31_SBI_FLASH_WRITE4) {
+		for (i = 0; i < words; i++)
+			*s31_flash_reg(S31_SPI1_FIFO + 4 * i) = s31_flash_buffer[i];
+		s31_flash_user_cmd(0x12, address, length, BIT(27));
+	} else {
+		s31_flash_user_cmd(0x21, address, 0, 0);
+	}
+
+	start = s31_flash_rdcycle();
+	do {
+		status = s31_flash_status1();
+		if ((u32)(s31_flash_rdcycle() - start) > S31_FLASH_WIP_TIMEOUT)
+			s31_flash_failed_completion();
+	} while (status & BIT(0));
+	if (status & BIT(1)) {
+		s31_flash_user_cmd(0x04, 0, 0, 0);
+		ret = 1;
+	}
+restore:
+	*s31_flash_reg(S31_SPI1_CACHE_FCTRL) = fctrl;
+	*s31_flash_reg(S31_SPI1_CTRL) = ctrl;
+	*s31_flash_reg(S31_SPI1_CLOCK) = clock;
+	*s31_flash_reg(S31_SPI1_MISC) = misc;
+	*s31_flash_reg(S31_SPI1_USER) = user;
+	*s31_flash_reg(S31_SPI1_USER1) = user1;
+	*s31_flash_reg(S31_SPI1_USER2) = user2;
+	*s31_flash_reg(S31_SPI1_ADDR) = addr;
+	*s31_flash_reg(S31_SPI1_MOSI_DLEN) = mosi;
+	*s31_flash_reg(S31_SPI1_MISO_DLEN) = miso;
+	__asm__ __volatile__("fence iorw, iorw" ::: "memory");
+	return ret;
+}
+
 static int __attribute__((section(".data.s31_flash_text"), noinline))
 s31_flash_rom_operation(u32 funcid, u32 address, const u32 *buffer, u32 length)
 {
@@ -486,7 +641,9 @@ s31_flash_rom_operation(u32 funcid, u32 address, const u32 *buffer, u32 length)
 	*sus_ctrl = saved_sus_ctrl &
 		~(S31_SPI1_AUTO_RESUME_EN | S31_SPI1_AUTO_SUSPEND_EN);
 	__asm__ __volatile__("fence iorw, iorw" ::: "memory");
-	if (funcid == S31_SBI_FLASH_ERASE)
+	if (funcid >= S31_SBI_FLASH_READ4)
+		ret = s31_flash_nor4(funcid, address, length);
+	else if (funcid == S31_SBI_FLASH_ERASE)
 		ret = ((s31_rom_flash_erase_t)S31_ROM_FLASH_ERASE)(address,
 								 length);
 	else
@@ -508,6 +665,20 @@ unstall:
 	return ret;
 }
 
+static bool s31_flash_has_4b(u32 jedec)
+{
+	u32 count = (readl((void *)S31_EFUSE_CRYPT_REG) >>
+		     21) & 7;
+
+	/* An odd count enables flash encryption. Raw SPI1 is not a
+	 * replacement for the encrypted read/write path.
+	 */
+	return jedec == S31_FLASH_4B_JEDEC &&
+	       !((count ^ (count >> 1) ^ (count >> 2)) & 1) &&
+	       !(readl((void *)S31_EFUSE_CRYPT_ERR_REG) & S31_EFUSE_CRYPT_MASK) &&
+	       !(*s31_flash_reg(S31_SPI1_DDR) & BIT(0));
+}
+
 static int s31_flash_ecall(unsigned long extid, unsigned long funcid,
 			   struct sbi_trap_regs *regs,
 			   struct sbi_ecall_return *out)
@@ -516,12 +687,59 @@ static int s31_flash_ecall(unsigned long extid, unsigned long funcid,
 	u32 length = regs->a2;
 	int ret;
 
-	if (funcid >= S31_SBI_FLASH_PREPARE)
+	/* The first-stage ROM filled device_id using RDID. Reading that
+	 * word needs no controller reconfiguration or XIP suspension.
+	 */
+	if (funcid == S31_SBI_FLASH_GET_JEDEC_ID ||
+	    funcid == S31_SBI_FLASH_GET_4B_SIZE) {
+		unsigned long chip = readl((void *)S31_ROM_FLASH_LEGACY_DATA);
+
+		if (chip < 0x2f000000UL || chip >= 0x2f080000UL || (chip & 3))
+			return SBI_ERR_FAILED;
+		out->value = readl((void *)chip);
+		if (funcid == S31_SBI_FLASH_GET_4B_SIZE)
+			out->value = s31_flash_has_4b(out->value) ?
+				     S31_FLASH_4B_SIZE : 0;
+		return SBI_SUCCESS;
+	}
+	if (funcid >= S31_SBI_FLASH_PREPARE && funcid <= S31_SBI_FLASH_RELEASE)
 		return s31_flash_peer_control(funcid, regs, out);
 	/* A matched Linux driver must first park the other hart in SRAM. */
 	if (!s31_flash_peers[current_hartid() ^ 1U].entered ||
 	    s31_flash_peers[current_hartid() ^ 1U].exited)
 		return SBI_ERR_DENIED;
+	if (funcid >= S31_SBI_FLASH_READ4 && funcid <= S31_SBI_FLASH_ERASE4) {
+		unsigned long chip = readl((void *)S31_ROM_FLASH_LEGACY_DATA);
+		u8 *bounce = (u8 *)s31_flash_buffer;
+
+		if (chip < 0x2f000000UL || chip >= 0x2f080000UL || (chip & 3) ||
+		    !s31_flash_has_4b(readl((void *)chip)))
+			return SBI_ERR_NOT_SUPPORTED;
+		if (!length || address < S31_FLASH_SIZE ||
+		    address >= S31_FLASH_4B_SIZE || length > S31_FLASH_4B_SIZE - address)
+			return SBI_ERR_INVALID_PARAM;
+		if (funcid == S31_SBI_FLASH_ERASE4) {
+			if ((address & 0xfff) || length != 0x1000)
+				return SBI_ERR_INVALID_PARAM;
+		} else {
+			if ((regs->a1 & 3) || length > S31_FLASH_FIFO_BYTES ||
+			    regs->a1 < S31_PSRAM_LINUX_START ||
+			    regs->a1 >= S31_PSRAM_LINUX_END ||
+			    length > S31_PSRAM_LINUX_END - regs->a1)
+				return SBI_ERR_INVALID_PARAM;
+			if (funcid == S31_SBI_FLASH_WRITE4) {
+				if (length > 256 - (address & 255))
+					return SBI_ERR_INVALID_PARAM;
+				sbi_memset(bounce, 0, sizeof(s31_flash_buffer));
+				sbi_memcpy(bounce, (const void *)regs->a1, length);
+			}
+		}
+		ret = s31_flash_rom_operation(funcid, address, NULL, length);
+		if (!ret && funcid == S31_SBI_FLASH_READ4)
+			sbi_memcpy((void *)regs->a1, bounce, length);
+		out->value = ret;
+		return ret ? SBI_ERR_FAILED : SBI_SUCCESS;
+	}
 	if (!length || address >= S31_FLASH_SIZE ||
 	    length > S31_FLASH_SIZE - address)
 		return SBI_ERR_INVALID_PARAM;
