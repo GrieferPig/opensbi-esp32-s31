@@ -12,7 +12,7 @@
 	       FW_TEXT_START == 0x2F000000,
 		"FW_TEXT_START must be a supported ESP32-S31 XIP/SPL load base")
 	ASSERT((FW_TEXT_START == 0x40220000 && FW_RW_START == 0x50FF0000) ||
-	       (FW_TEXT_START == 0x4000e400 && FW_RW_START == 0x2F00F000) ||
+	       (FW_TEXT_START == 0x4000e400 && (FW_RW_START == 0x2F000000 || FW_RW_START == 0x2F00F000)) ||
 	       (FW_TEXT_START == 0x2F000000 && FW_RW_START == 0x2F021000),
 		"FW_RW_START must match the selected ESP32-S31 boot layout")
 
