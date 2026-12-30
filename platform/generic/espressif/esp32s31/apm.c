@@ -16,6 +16,8 @@
 #define S31_HP_MEM_APM_BASE		0x20504800UL
 #define S31_CPU_APM_BASE		0x20504c00UL
 #define S31_LP_APM_BASE			0x20706c00UL
+#define S31_HP_PERI1_PMS_BASE		0x2058a000UL
+#define S31_HP_PERI1_PMS_CORDIC_CTRL	(S31_HP_PERI1_PMS_BASE + 0x68UL)
 #define S31_APM_FILTER_EN_OFF		0x00UL
 #define S31_APM_REGION0_ATTR_OFF	0x0cUL
 #define S31_APM_REGION_STRIDE		0x0cUL
@@ -58,6 +60,13 @@ void s31_apm_init(void)
 		writel(desc->paths,
 		       (void *)(desc->base + desc->func_ctrl_off));
 	}
+
+	/*
+	 * Allow U-mode (REE0/1/2) read/write access to the CORDIC MMIO block
+	 * so userspace SDK libraries can mmap it via uio_pdrv_genirq without a
+	 * custom kernel miscdevice. Leave bit 8 (lock) clear.
+	 */
+	writel(0xff, (void *)S31_HP_PERI1_PMS_CORDIC_CTRL);
 }
 
 void s31_tee_supervisor_priv_sel_to_m(void)
